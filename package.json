@@ -14,10 +14,10 @@
     "dist"
   ],
   "scripts": {
-    "build": "vite build",
-    "dev": "vite build --watch",
+    "build": "vite build --config vite.popout.config.ts && vite build",
+    "dev": "vite build --config vite.popout.config.ts && vite build --watch",
     "typecheck": "tsc --noEmit",
-    "check": "tsc --noEmit && vite build"
+    "check": "tsc --noEmit && npm run build"
   },
   "dependencies": {
     "@opencode/plugin": "2.5.1"

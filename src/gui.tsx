@@ -1,4 +1,10 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { BrowserWindow, ipcMain, screen, shell, type Rectangle } from "electron"
+import { mkdirSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import popoutHtmlRaw from "../dist/popout/index.html?raw"
+import popoutPreloadRaw from "../dist/popout/preload.cjs?raw"
 import {
   Command,
   MenuItem,
@@ -18,191 +24,20 @@ import {
 } from "@opencode/plugin/gui"
 import { Schema } from "effect"
 import css from "./gui.css?inline"
+import { PopoutIpc } from "./popout-ipc"
 import { KanbanRpc } from "./rpc"
 import {
   COLUMNS,
   COLUMN_TITLES,
+  createChecklistID,
   type CardFinishedEvent,
   type CardView,
+  type ChecklistItem,
   type Column,
   type SmartSummaryModel,
 } from "./types"
 
-const messages = {
-  en: {
-    "panel.title": "Kanban",
-    "command.open": "Open Kanban board",
-    "toast.needSession": "Open a session first, then run the command again",
-    "toast.created": "Card created",
-    "toast.saved": "Card saved",
-    "toast.started": "Card started",
-    "toast.deleted": "Card deleted",
-    "toast.summary": "Summary refreshed",
-    "toast.smartSummary": "Smart summary updated",
-    "settings.saved": "Settings saved",
-    "action.new": "New card",
-    "action.refresh": "Refresh",
-    "action.open": "Go to session",
-    "action.start": "Start",
-    "action.summary": "Refresh summary",
-    "action.smartSummary": "Smart summary",
-    "action.edit": "Edit",
-    "action.delete": "Delete",
-    "action.save": "Save",
-    "action.cancel": "Cancel",
-    "action.create": "Create",
-    "action.prev": "Move left",
-    "action.next": "Move right",
-    "action.retry": "Retry",
-    "action.reset": "Reset",
-    "filter.search": "Search",
-    "filter.searchPlaceholder": "Search title, summary, prompt",
-    "filter.project": "Project",
-    "filter.allProjects": "All projects",
-    "filter.runningOnly": "Running only",
-    "filter.sort": "Sort by",
-    "filter.sortUpdated": "Updated",
-    "filter.sortCreated": "Created",
-    "filter.sortTitle": "Title",
-    "filter.direction": "Sort direction",
-    "filter.directionDesc": "Descending",
-    "filter.directionAsc": "Ascending",
-    "filter.remember": "Remember search and filters",
-    "field.title": "Title",
-    "field.prompt": "Prompt",
-    "field.prompt.placeholder": "Prompt sent to a new session when the card is started. Leave empty for an informational card.",
-    "field.directory": "Directory",
-    "field.column": "Column",
-    "field.summary": "Cached summary",
-    "field.summary.placeholder": "Short summary other agents will read instead of the full session",
-    "field.parent": "Parent card",
-    "field.none": "None",
-    "field.startNow": "Start immediately (send prompt to a new session)",
-    "card.noSummary": "No summary yet",
-    "card.current": "Open card session",
-    "status.running": "running",
-    "status.done": "done",
-    "status.failed": "failed",
-    "status.interrupted": "interrupted",
-    "empty.column": "Drop cards here",
-    "empty.filtered": "No matching cards",
-    "board.loading": "Loading cards…",
-    "error.titleRequired": "Title is required",
-    "confirm.delete": "Delete card \"{{title}}\"?",
-    "confirm.delete.description": "Its session and all child sessions will be deleted. This cannot be undone.",
-    "column.todo": "ToDo",
-    "column.in_progress": "In Progress",
-    "column.test": "Test",
-    "column.done": "Done",
-    "dialog.create": "New card",
-    "dialog.edit": "Edit card",
-    "hint.drag": "Drag cards between columns or use the arrows.",
-    "notify.completed": "Card completed",
-    "notify.failed": "Card failed",
-    "notify.failedDetail": "Session failed",
-    "notify.interrupted": "Session interrupted",
-    "notify.untitled": "Untitled",
-    "source.ai": "AI summary",
-    "source.manual": "Manual",
-    "source.agent": "Agent",
-    "source.auto": "Auto",
-    "settings.title": "Kanban",
-    "settings.description": "Kanban board settings.",
-    "settings.section": "Smart summary",
-    "settings.model.title": "Smart summary model",
-    "settings.model.description": "Model used to generate smart card summaries. By default the same model as the card session is used.",
-    "settings.model.session": "Same as session",
-    "settings.model.loading": "Loading models…",
-    "settings.model.loadError": "Could not load the model list",
-  },
-  ru: {
-    "panel.title": "Канбан",
-    "command.open": "Открыть канбан-доску",
-    "toast.needSession": "Сначала откройте сессию, затем повторите команду",
-    "toast.created": "Карточка создана",
-    "toast.saved": "Карточка сохранена",
-    "toast.started": "Карточка запущена",
-    "toast.deleted": "Карточка удалена",
-    "toast.summary": "Саммари обновлено",
-    "toast.smartSummary": "Умное саммари обновлено",
-    "settings.saved": "Настройки сохранены",
-    "action.new": "Новая карточка",
-    "action.refresh": "Обновить",
-    "action.open": "Перейти в сессию",
-    "action.start": "Запустить",
-    "action.summary": "Обновить саммари",
-    "action.smartSummary": "Умное саммари",
-    "action.edit": "Редактировать",
-    "action.delete": "Удалить",
-    "action.save": "Сохранить",
-    "action.cancel": "Отмена",
-    "action.create": "Создать",
-    "action.prev": "Левее",
-    "action.next": "Правее",
-    "action.retry": "Повторить",
-    "action.reset": "Сбросить",
-    "filter.search": "Поиск",
-    "filter.searchPlaceholder": "Поиск по названию, саммари, промпту",
-    "filter.project": "Проект",
-    "filter.allProjects": "Все проекты",
-    "filter.runningOnly": "Только выполняющиеся",
-    "filter.sort": "Сортировка",
-    "filter.sortUpdated": "Обновление",
-    "filter.sortCreated": "Создание",
-    "filter.sortTitle": "Название",
-    "filter.direction": "Направление сортировки",
-    "filter.directionDesc": "По убыванию",
-    "filter.directionAsc": "По возрастанию",
-    "filter.remember": "Запоминать поиск и фильтры",
-    "field.title": "Название",
-    "field.prompt": "Промпт",
-    "field.prompt.placeholder": "Промпт, который отправится в новую сессию при запуске карточки. Для информационной карточки оставьте пустым.",
-    "field.directory": "Каталог",
-    "field.column": "Колонка",
-    "field.summary": "Кэш-саммари",
-    "field.summary.placeholder": "Короткое саммари, которое другие агенты прочитают вместо всей сессии",
-    "field.parent": "Родительская карточка",
-    "field.none": "Нет",
-    "field.startNow": "Запустить сразу (отправить промпт в новую сессию)",
-    "card.noSummary": "Саммари пока нет",
-    "card.current": "Открыть сессию карточки",
-    "status.running": "выполняется",
-    "status.done": "готово",
-    "status.failed": "ошибка",
-    "status.interrupted": "прервано",
-    "empty.column": "Перетащите карточку сюда",
-    "empty.filtered": "Нет подходящих карточек",
-    "board.loading": "Загрузка карточек…",
-    "error.titleRequired": "Укажите название",
-    "confirm.delete": "Удалить карточку «{{title}}»?",
-    "confirm.delete.description": "Её сессия и все дочерние сессии будут удалены. Это действие нельзя отменить.",
-    "column.todo": "ToDo",
-    "column.in_progress": "In Progress",
-    "column.test": "Test",
-    "column.done": "Done",
-    "dialog.create": "Новая карточка",
-    "dialog.edit": "Редактировать карточку",
-    "hint.drag": "Перетаскивайте карточки между колонками или используйте стрелки.",
-    "notify.completed": "Карточка завершена",
-    "notify.failed": "Карточка завершена с ошибкой",
-    "notify.failedDetail": "Сессия завершилась с ошибкой",
-    "notify.interrupted": "Сессия прервана",
-    "notify.untitled": "Без названия",
-    "source.ai": "ИИ-саммари",
-    "source.manual": "Вручную",
-    "source.agent": "Агент",
-    "source.auto": "Авто",
-    "settings.title": "Канбан",
-    "settings.description": "Настройки канбан-доски.",
-    "settings.section": "Умное саммари",
-    "settings.model.title": "Модель умного саммари",
-    "settings.model.description": "Модель для генерации умных саммари карточек. По умолчанию используется та же модель, что у сессии карточки.",
-    "settings.model.session": "Как у сессии",
-    "settings.model.loading": "Загрузка моделей…",
-    "settings.model.loadError": "Не удалось загрузить список моделей",
-  },
-} as const
-
+import { messages } from "./i18n"
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message
   if (typeof error === "string") return error
@@ -289,6 +124,9 @@ function CardDialog(props: CardDialogProps) {
   const [column, setColumn] = createSignal<Column>(props.card?.column ?? "todo")
   const [summary, setSummary] = createSignal(props.card?.summary ?? "")
   const [parentID, setParentID] = createSignal(props.card?.parentCardID ?? "")
+  const [checklist, setChecklist] = createSignal<ChecklistItem[]>(props.card?.checklist ?? [])
+  const [newItem, setNewItem] = createSignal("")
+  const [worktree, setWorktree] = createSignal(props.card?.worktree ?? false)
   const [start, setStart] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string | null>(null)
@@ -307,6 +145,25 @@ function CardDialog(props: CardDialogProps) {
     if (parentSelect) parentSelect.value = parentID()
   })
 
+  function addChecklistItem() {
+    const text = newItem().trim()
+    if (!text) return
+    setChecklist([...checklist(), { id: createChecklistID(), text, done: false }])
+    setNewItem("")
+  }
+
+  function toggleChecklistAt(index: number, done: boolean) {
+    setChecklist((items) => items.map((item, i) => (i === index ? { ...item, done } : item)))
+  }
+
+  function renameChecklistAt(index: number, text: string) {
+    setChecklist((items) => items.map((item, i) => (i === index ? { ...item, text } : item)))
+  }
+
+  function removeChecklistAt(index: number) {
+    setChecklist((items) => items.filter((_, i) => i !== index))
+  }
+
   async function save() {
     if (busy()) return
     if (!title().trim()) {
@@ -324,6 +181,8 @@ function CardDialog(props: CardDialogProps) {
           column: column(),
           directory: directory(),
           parentCardID: parentID() || null,
+          checklist: checklist(),
+          worktree: worktree(),
           start: start(),
         })) as { card: CardView }
         props.onSaved(result.card, true)
@@ -334,8 +193,12 @@ function CardDialog(props: CardDialogProps) {
           prompt: prompt(),
           column: column(),
           parentCardID: parentID() || null,
+          checklist: checklist(),
         }
         if (summary() !== (props.card?.summary ?? "")) patch.summary = summary()
+        if (!props.card?.startedAt && !props.card?.worktreeDirectory && worktree() !== (props.card?.worktree ?? false)) {
+          patch.worktree = worktree()
+        }
         const result = (await rpc.update(patch)) as { card: CardView }
         props.onSaved(result.card, false)
       }
@@ -348,7 +211,11 @@ function CardDialog(props: CardDialogProps) {
 
   return (
     <ctx.ui.Dialog
-      title={ctx.t(props.mode === "create" ? "dialog.create" : "dialog.edit")}
+      title={
+        props.mode === "edit" && props.card?.key
+          ? `${props.card.key} — ${ctx.t("dialog.edit")}`
+          : ctx.t(props.mode === "create" ? "dialog.create" : "dialog.edit")
+      }
       size="large"
       footer={
         <div class="kb-dialog-footer">
@@ -384,6 +251,60 @@ function CardDialog(props: CardDialogProps) {
             onInput={(event) => setPrompt(event.currentTarget.value)}
           />
         </label>
+
+        <div class="kb-field">
+          <span class="kb-label">{ctx.t("checklist.title")}</span>
+          <div class="kb-checklist-editor">
+            <Index each={checklist()}>
+              {(item, index) => (
+                <div class="kb-checklist-row">
+                  <input
+                    type="checkbox"
+                    class="kb-checklist-checkbox"
+                    checked={item().done}
+                    aria-label={ctx.t("checklist.title")}
+                    onChange={(event) => toggleChecklistAt(index, event.currentTarget.checked)}
+                  />
+                  <input
+                    class="kb-input kb-checklist-input"
+                    value={item().text}
+                    aria-label={ctx.t("checklist.itemPlaceholder")}
+                    placeholder={ctx.t("checklist.itemPlaceholder")}
+                    onInput={(event) => renameChecklistAt(index, event.currentTarget.value)}
+                  />
+                  <ctx.ui.IconButton
+                    icon="trash"
+                    label={ctx.t("checklist.remove")}
+                    size="small"
+                    variant="ghost-muted"
+                    onClick={() => removeChecklistAt(index)}
+                  />
+                </div>
+              )}
+            </Index>
+            <Show when={checklist().length === 0}>
+              <div class="kb-hint">{ctx.t("checklist.empty")}</div>
+            </Show>
+            <div class="kb-checklist-add">
+              <input
+                class="kb-input"
+                value={newItem()}
+                placeholder={ctx.t("checklist.placeholder")}
+                aria-label={ctx.t("checklist.placeholder")}
+                onInput={(event) => setNewItem(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault()
+                    addChecklistItem()
+                  }
+                }}
+              />
+              <ctx.ui.Button size="small" variant="neutral" icon="plus" onClick={addChecklistItem}>
+                {ctx.t("action.add")}
+              </ctx.ui.Button>
+            </div>
+          </div>
+        </div>
 
         <div class="kb-row">
           <label class="kb-field">
@@ -439,6 +360,12 @@ function CardDialog(props: CardDialogProps) {
             />
           </label>
           <ctx.ui.Switch
+            label={ctx.t("field.worktree")}
+            checked={worktree()}
+            onChange={setWorktree}
+          />
+          <div class="kb-hint">{ctx.t("field.worktree.hint")}</div>
+          <ctx.ui.Switch
             label={ctx.t("field.startNow")}
             checked={start()}
             onChange={setStart}
@@ -446,6 +373,23 @@ function CardDialog(props: CardDialogProps) {
         </Show>
 
         <Show when={props.mode === "edit"}>
+          <Show
+            when={props.card?.worktreeDirectory}
+            fallback={
+              <Show when={!props.card?.startedAt}>
+                <ctx.ui.Switch
+                  label={ctx.t("field.worktree")}
+                  checked={worktree()}
+                  onChange={setWorktree}
+                />
+                <div class="kb-hint">{ctx.t("field.worktree.hint")}</div>
+              </Show>
+            }
+          >
+            <div class="kb-hint">
+              {ctx.t("field.worktree.locked", { path: props.card?.worktreeDirectory ?? "" })}
+            </div>
+          </Show>
           <label class="kb-field">
             <span class="kb-label">{ctx.t("field.summary")}</span>
             <textarea
@@ -727,7 +671,7 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
       if (onlyRunning && !card.running) return false
       if (selectedProject && (card.directory ?? "") !== selectedProject) return false
       if (needle) {
-        const haystack = `${card.title}\n${card.summary}\n${card.prompt}`.toLocaleLowerCase()
+        const haystack = `${card.key ?? ""}\n${card.title}\n${card.summary}\n${card.prompt}`.toLocaleLowerCase()
         if (!haystack.includes(needle)) return false
       }
       return true
@@ -825,6 +769,22 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
     }
   }
 
+  async function toggleChecklistItem(card: CardView, itemID: string, done: boolean) {
+    const key = `check:${card.sessionID}:${itemID}`
+    setBusy(key)
+    const checklist = card.checklist.map((item) => (item.id === itemID ? { ...item, done } : item))
+    try {
+      setCards((prev) => prev.map((item) => (item.sessionID === card.sessionID ? { ...item, checklist } : item)))
+      await rpc().update({ sessionID: card.sessionID, checklist })
+      await refresh(true)
+    } catch (err) {
+      showError(err)
+      await refresh(true)
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function startCard(card: CardView) {
     const key = `start:${card.sessionID}`
     setBusy(key)
@@ -868,10 +828,21 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
     }
   }
 
+  async function revealPath(path: string) {
+    try {
+      const ok = ctx.desktop ? await ctx.desktop.reveal(path) : false
+      if (!ok) showError(ctx.t("error.revealFailed"))
+    } catch (err) {
+      showError(err)
+    }
+  }
+
   async function deleteCard(card: CardView) {
     const ok = await ctx.dialogs.confirm({
       title: ctx.t("confirm.delete", { title: card.title }),
-      description: ctx.t("confirm.delete.description"),
+      description: ctx.t(
+        card.worktreeDirectory ? "confirm.delete.worktree" : "confirm.delete.description",
+      ),
       confirm: ctx.t("action.delete"),
       cancel: ctx.t("action.cancel"),
       danger: true,
@@ -961,6 +932,9 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
           title={ctx.t("action.open")}
           onClick={() => void openSession(card)}
         >
+          <Show when={card.key}>
+            <span class="kb-card-key">{card.key}</span>{" "}
+          </Show>
           {card.title}
         </button>
 
@@ -977,8 +951,21 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
           <Show when={card.directory}>
             <span class="kb-badge">{baseName(card.directory)}</span>
           </Show>
+          <Show when={card.worktree}>
+            <span
+              class={`kb-badge kb-badge-worktree${card.worktreeDirectory ? "" : " kb-badge-pending"}`}
+              title={card.worktreeDirectory ?? ctx.t("badge.worktree.pending")}
+            >
+              ⎇ {ctx.t("badge.worktree")}
+            </span>
+          </Show>
           <Show when={card.summary.trim() && card.summarySource !== "none"}>
             <span class="kb-badge kb-badge-source">{ctx.t(`source.${card.summarySource}`)}</span>
+          </Show>
+          <Show when={card.checklist.length > 0}>
+            <span class="kb-badge kb-badge-progress" title={ctx.t("checklist.progress")}>
+              ✓ {card.checklist.filter((item) => item.done).length}/{card.checklist.length}
+            </span>
           </Show>
         </div>
 
@@ -987,6 +974,29 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
           fallback={<div class="kb-summary kb-muted">{ctx.t("card.noSummary")}</div>}
         >
           <div class="kb-summary">{card.summary}</div>
+        </Show>
+
+        <Show when={card.checklist.length > 0}>
+          <div class="kb-checklist">
+            <For each={card.checklist}>
+              {(item) => (
+                <label class="kb-checklist-item">
+                  <input
+                    type="checkbox"
+                    class="kb-checklist-checkbox"
+                    checked={item.done}
+                    disabled={busy() === `check:${card.sessionID}:${item.id}`}
+                    onChange={(event) =>
+                      void toggleChecklistItem(card, item.id, event.currentTarget.checked)
+                    }
+                  />
+                  <span class={`kb-checklist-text${item.done ? " kb-checklist-done" : ""}`}>
+                    {item.text}
+                  </span>
+                </label>
+              )}
+            </For>
+          </div>
         </Show>
 
         <div class="kb-card-actions">
@@ -1007,6 +1017,16 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
                 busy={busyKey("start")}
                 disabled={!!busy() && !busyKey("start")}
                 onClick={() => void startCard(card)}
+              />
+            </ctx.ui.Tooltip>
+          </Show>
+          <Show when={card.worktreeDirectory}>
+            <ctx.ui.Tooltip value={ctx.t("action.reveal")}>
+              <ctx.ui.IconButton
+                icon="folder"
+                label={ctx.t("action.reveal")}
+                size="small"
+                onClick={() => void revealPath(card.worktreeDirectory ?? "")}
               />
             </ctx.ui.Tooltip>
           </Show>
@@ -1076,6 +1096,19 @@ function BoardPanel(props: { panel: PanelProps; store: Persisted<BoardViewState,
           <span class="kb-count">{visibleCards().length}</span>
         </div>
         <div class="kb-header-actions">
+          <ctx.ui.Tooltip value={ctx.t("action.popout")}>
+            <ctx.ui.IconButton
+              icon="expand"
+              label={ctx.t("action.popout")}
+              size="small"
+              onClick={() =>
+                void openPopoutFromWindow(ctx, {
+                  serverID: props.panel.session.server.id,
+                  directory: props.panel.session.directory,
+                })
+              }
+            />
+          </ctx.ui.Tooltip>
           <ctx.ui.Tooltip value={ctx.t("action.refresh")}>
             <ctx.ui.IconButton
               icon="refresh"
@@ -1295,6 +1328,48 @@ function toggleBoard(ctx: GuiContext) {
   ctx.layout.open(key, session)
 }
 
+async function openPopoutFromWindow(ctx: GuiContext, host?: { serverID: string; directory: string }) {
+  const session = boardTarget(ctx)
+  let serverID = host?.serverID ?? session?.server.id ?? ""
+  if (!serverID) serverID = notificationServerID(ctx) ?? ""
+  const sessionDirectory =
+    session && "directory" in session && typeof session.directory === "string" ? session.directory : ""
+  const directory = host?.directory ?? sessionDirectory
+  try {
+    await ctx.main(PopoutIpc).open({ serverID, directory })
+  } catch (err) {
+    ctx.toast.show({
+      title: ctx.t("panel.title"),
+      description: `${ctx.t("popout.unavailable")}: ${errorText(err)}`,
+      variant: "error",
+    })
+  }
+}
+
+async function openSessionFromPopout(
+  ctx: GuiContext,
+  payload: { serverID: string; sessionID: string },
+): Promise<void> {
+  const serverID = payload.serverID || notificationServerID(ctx) || ""
+  const server = serverID ? ctx.servers.get(serverID) : undefined
+  const client = server?.client ?? ctx.client
+  try {
+    const info = await client.session.get({ sessionID: payload.sessionID })
+    if (info.time?.archived) {
+      await client.session.update({ sessionID: payload.sessionID, archived: false })
+    }
+  } catch (err) {
+    ctx.toast.show({ title: ctx.t("panel.title"), description: errorText(err), variant: "error" })
+    return
+  }
+  const targetID = serverID || notificationServerID(ctx) || ""
+  if (!targetID) {
+    ctx.toast.show({ title: ctx.t("panel.title"), description: ctx.t("popout.unavailable"), variant: "error" })
+    return
+  }
+  ctx.tabs.open({ server: targetID, id: payload.sessionID }, { focus: true })
+}
+
 const NOTIFY_MESSAGE_LIMIT = 260
 
 function clipText(text: string, max: number): string {
@@ -1405,6 +1480,10 @@ export default Plugin.define({
   setup(ctx) {
     ctx.add(Style, css)
     setupCardNotifications(ctx)
+    const popout = ctx.main(PopoutIpc)
+    popout.on("openSession", (payload) => {
+      void openSessionFromPopout(ctx, payload)
+    })
 
     const boardTab: PanelTab = {
       id: "board",
@@ -1420,6 +1499,17 @@ export default Plugin.define({
       keywords: "kanban board todo tasks cards sessions",
       group: ctx.t("panel.title"),
       run: () => openBoard(ctx),
+    }))
+
+    ctx.add(Command, (): Command => ({
+      id: "popout",
+      title: ctx.t("command.popout"),
+      keywords: "kanban popout separate window monitor отдельное окно второй монитор",
+      group: ctx.t("panel.title"),
+      enabled: ctx.app.platform === "desktop",
+      run: async () => {
+        await openPopoutFromWindow(ctx)
+      },
     }))
 
     ctx.add(MenuItem, (): SessionPanelMenuItem => ({
@@ -1503,5 +1593,316 @@ export default Plugin.define({
       list: (input) => (input.open.includes("board") ? [boardTab] : []),
       render: (props) => <BoardPanel panel={props} store={ctx.stores.boardView} />,
     })
+  },
+  main(ctx) {
+    const CHANNELS = {
+      rpc: "kanban:popout:rpc",
+      context: "kanban:popout:context",
+      openSession: "kanban:popout:open-session",
+      viewGet: "kanban:popout:view-get",
+      viewSet: "kanban:popout:view-set",
+      reveal: "kanban:popout:reveal",
+      close: "kanban:popout:close",
+    } as const
+    const RPC_METHODS = new Set([
+      "list",
+      "create",
+      "update",
+      "start",
+      "refreshSummary",
+      "smartSummary",
+      "getSettings",
+      "saveSettings",
+      "remove",
+    ])
+    const viewStore = ctx.storage.store("popoutBoardView", { schema: Schema.String, initial: "" })
+    const boundsStore = ctx.storage.store("popoutBounds", { schema: Schema.String, initial: "" })
+
+    let popoutWindow: BrowserWindow | undefined
+    let targetWindowId: number | undefined
+    let hostInfo = { serverID: "", directory: "" }
+    let saveTimer: ReturnType<typeof setTimeout> | undefined
+    let emitOpenSession:
+      | ((data: { serverID: string; sessionID: string }, windowId?: number) => void)
+      | undefined
+    const ipcCleanups: Array<() => void> = []
+    let cleaned = false
+
+    const isPopoutSender = (event: { sender?: unknown }) =>
+      !!popoutWindow && !popoutWindow.isDestroyed() && event.sender === popoutWindow.webContents
+
+    function resolveMainWindow(): BrowserWindow | undefined {
+      if (targetWindowId !== undefined) {
+        const window = ctx.windows.get(targetWindowId)
+        if (window && !window.isDestroyed()) return window
+      }
+      return ctx.windows.focused() ?? ctx.windows.list()[0]
+    }
+
+    function dispatchRpc(method: string, input: unknown): Promise<unknown> {
+      const rpc = ctx.client.rpc(KanbanRpc)
+      switch (method) {
+        case "list":
+          return rpc.list(input ?? {}) as Promise<unknown>
+        case "create":
+          return rpc.create(input ?? {}) as Promise<unknown>
+        case "update":
+          return rpc.update(input ?? {}) as Promise<unknown>
+        case "start":
+          return rpc.start(input ?? {}) as Promise<unknown>
+        case "refreshSummary":
+          return rpc.refreshSummary(input ?? {}) as Promise<unknown>
+        case "smartSummary":
+          return rpc.smartSummary(input ?? {}) as Promise<unknown>
+        case "getSettings":
+          return rpc.getSettings(input ?? {}) as Promise<unknown>
+        case "saveSettings":
+          return rpc.saveSettings(input ?? {}) as Promise<unknown>
+        case "remove":
+          return rpc.remove(input ?? {}) as Promise<unknown>
+        default:
+          return Promise.reject(new Error(`Unknown kanban RPC method: ${method}`))
+      }
+    }
+
+    function parseBounds(): Rectangle | null {
+      try {
+        const raw = JSON.parse(boundsStore.value) as Partial<Rectangle>
+        if (!raw || typeof raw !== "object") return null
+        const { x, y, width, height } = raw
+        if (
+          typeof x !== "number" ||
+          typeof y !== "number" ||
+          typeof width !== "number" ||
+          typeof height !== "number" ||
+          ![x, y, width, height].every(Number.isFinite) ||
+          width < 600 ||
+          height < 360
+        ) {
+          return null
+        }
+        const rect: Rectangle = { x, y, width, height }
+        const visible = screen.getAllDisplays().some((display) => {
+          const area = display.workArea
+          const intersectX = Math.max(0, Math.min(rect.x + rect.width, area.x + area.width) - Math.max(rect.x, area.x))
+          const intersectY = Math.max(0, Math.min(rect.y + rect.height, area.y + area.height) - Math.max(rect.y, area.y))
+          return intersectX >= 120 && intersectY >= 80
+        })
+        return visible ? rect : null
+      } catch {
+        return null
+      }
+    }
+
+    function defaultBounds(): Rectangle {
+      const mainWindow = resolveMainWindow()
+      const mainDisplay = mainWindow ? screen.getDisplayMatching(mainWindow.getBounds()) : screen.getPrimaryDisplay()
+      const displays = screen.getAllDisplays()
+      const targetDisplay = displays.find((display) => display.id !== mainDisplay.id) ?? mainDisplay
+      const area = targetDisplay.workArea
+      const width = Math.min(1280, Math.max(640, area.width - 40))
+      const height = Math.min(860, Math.max(420, area.height - 60))
+      return {
+        x: Math.round(area.x + (area.width - width) / 2),
+        y: Math.round(area.y + (area.height - height) / 2),
+        width,
+        height,
+      }
+    }
+
+    function persistBounds() {
+      if (!popoutWindow || popoutWindow.isDestroyed()) return
+      try {
+        boundsStore.set(JSON.stringify(popoutWindow.getBounds()))
+      } catch {}
+    }
+
+    function scheduleSaveBounds() {
+      if (saveTimer) clearTimeout(saveTimer)
+      saveTimer = setTimeout(() => {
+        saveTimer = undefined
+        persistBounds()
+      }, 200)
+    }
+
+    function closePopout(): boolean {
+      if (popoutWindow && !popoutWindow.isDestroyed()) {
+        persistBounds()
+        popoutWindow.close()
+      }
+      return true
+    }
+
+    function ensurePopoutFiles(): { html: string; preload: string } {
+      const dir = path.join(os.tmpdir(), "opencode-kanban-popout")
+      mkdirSync(dir, { recursive: true })
+      const html = path.join(dir, "index.html")
+      const preload = path.join(dir, "preload.cjs")
+      writeFileSync(html, popoutHtmlRaw, "utf8")
+      writeFileSync(preload, popoutPreloadRaw, "utf8")
+      return { html, preload }
+    }
+
+    function openPopout(): boolean {
+      if (popoutWindow && !popoutWindow.isDestroyed()) {
+        if (popoutWindow.isMinimized()) popoutWindow.restore()
+        popoutWindow.show()
+        popoutWindow.focus()
+        return true
+      }
+      const files = ensurePopoutFiles()
+      const bounds = parseBounds() ?? defaultBounds()
+      const window = new BrowserWindow({
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        minWidth: 640,
+        minHeight: 420,
+        show: false,
+        title: "Kanban",
+        backgroundColor: "#14161b",
+        webPreferences: {
+          preload: files.preload,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          webSecurity: true,
+        },
+      })
+      popoutWindow = window
+      window.once("ready-to-show", () => {
+        if (!window.isDestroyed()) window.show()
+      })
+      window.on("move", scheduleSaveBounds)
+      window.on("moved", scheduleSaveBounds)
+      window.on("resize", scheduleSaveBounds)
+      window.on("resized", scheduleSaveBounds)
+      window.on("close", persistBounds)
+      window.on("closed", () => {
+        if (saveTimer) {
+          clearTimeout(saveTimer)
+          saveTimer = undefined
+        }
+        if (popoutWindow === window) popoutWindow = undefined
+      })
+      void window.loadFile(files.html).catch((err) => {
+        ctx.log.write("error", "kanban popout failed to load", { error: String(err) })
+      })
+      return true
+    }
+
+    function addHandle(channel: string, listener: (event: any, ...args: any[]) => unknown) {
+      ipcMain.removeHandler(channel)
+      ipcMain.handle(channel, listener)
+      ipcCleanups.push(() => ipcMain.removeHandler(channel))
+    }
+
+    function addListener(channel: string, listener: (event: any, ...args: any[]) => void) {
+      ipcMain.removeListener(channel, listener)
+      ipcMain.on(channel, listener)
+      ipcCleanups.push(() => ipcMain.removeListener(channel, listener))
+    }
+
+    ctx.onCleanup(() => {
+      if (cleaned) return
+      cleaned = true
+      if (saveTimer) clearTimeout(saveTimer)
+      for (const cleanup of ipcCleanups.splice(0)) cleanup()
+      if (popoutWindow && !popoutWindow.isDestroyed()) {
+        persistBounds()
+        popoutWindow.destroy()
+      }
+      popoutWindow = undefined
+      emitOpenSession = undefined
+      if (provider) provider.dispose()
+    })
+
+    const provider = ctx.provide(PopoutIpc, {
+      open(input, caller) {
+        hostInfo = {
+          serverID: typeof input.serverID === "string" ? input.serverID : "",
+          directory: typeof input.directory === "string" ? input.directory : "",
+        }
+        targetWindowId = caller.window
+        return openPopout()
+      },
+    })
+    emitOpenSession = (data, windowId) => {
+      provider.emit("openSession", data, windowId)
+    }
+
+    addHandle(CHANNELS.rpc, async (event, method, input) => {
+      if (!isPopoutSender(event)) throw new Error("Unknown sender")
+      if (typeof method !== "string" || !RPC_METHODS.has(method)) {
+        throw new Error(`Unknown kanban RPC method: ${String(method)}`)
+      }
+      return dispatchRpc(method, input)
+    })
+
+    addHandle(CHANNELS.context, (event) => {
+      if (!isPopoutSender(event)) throw new Error("Unknown sender")
+      return { ...hostInfo }
+    })
+
+    addHandle(CHANNELS.viewGet, (event) => {
+      if (!isPopoutSender(event)) throw new Error("Unknown sender")
+      return viewStore.value
+    })
+
+    addHandle(CHANNELS.viewSet, (event, value) => {
+      if (!isPopoutSender(event)) throw new Error("Unknown sender")
+      if (typeof value !== "string" || value.length > 50000) throw new Error("Invalid view state")
+      viewStore.set(value)
+      return true
+    })
+
+    addHandle(CHANNELS.reveal, (event, targetPath) => {
+      if (!isPopoutSender(event)) throw new Error("Unknown sender")
+      if (typeof targetPath !== "string" || !targetPath) return false
+      try {
+        shell.showItemInFolder(targetPath)
+        return true
+      } catch {
+        return false
+      }
+    })
+
+    addListener(CHANNELS.openSession, (event, sessionID) => {
+      if (!isPopoutSender(event)) return
+      if (typeof sessionID !== "string" || !sessionID) return
+      const target = resolveMainWindow()
+      if (!target) return
+      if (target.isMinimized()) target.restore()
+      target.show()
+      target.focus()
+      emitOpenSession?.({ serverID: hostInfo.serverID, sessionID }, target.id)
+    })
+
+    addListener(CHANNELS.close, (event) => {
+      if (!isPopoutSender(event)) return
+      closePopout()
+    })
+
+    const onDisplayRemoved = () => {
+      if (!popoutWindow || popoutWindow.isDestroyed()) return
+      const bounds = popoutWindow.getBounds()
+      const stillVisible = screen.getAllDisplays().some((display) => {
+        const area = display.workArea
+        const ix = Math.max(0, Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x))
+        const iy = Math.max(0, Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y))
+        return ix >= 120 && iy >= 80
+      })
+      if (!stillVisible) {
+        const fallback = defaultBounds()
+        popoutWindow.setBounds(fallback)
+        persistBounds()
+      }
+    }
+    screen.on("display-removed", onDisplayRemoved)
+    ctx.onCleanup(() => {
+      screen.removeListener("display-removed", onDisplayRemoved)
+    })
+    ctx.log.write("info", "kanban popout ready", { version: ctx.app.version })
   },
 })

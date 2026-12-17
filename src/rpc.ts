@@ -21,6 +21,17 @@ const smartSummaryModelSchema = {
   ],
 } as const
 
+const checklistItemSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    text: { type: "string" },
+    done: { type: "boolean" },
+  },
+  required: ["id", "text", "done"],
+  additionalProperties: false,
+} as const
+
 const cardSchema = {
   type: "object",
   properties: {
@@ -32,6 +43,12 @@ const cardSchema = {
     summarySource: summarySourceSchema,
     parentCardID: nullableString,
     related: { type: "array", items: { type: "string" } },
+    checklist: { type: "array", items: checklistItemSchema },
+    prefix: nullableString,
+    number: nullableNumber,
+    key: nullableString,
+    worktree: { type: "boolean" },
+    worktreeDirectory: nullableString,
     startedAt: nullableNumber,
     createdAt: { type: "number" },
     updatedAt: { type: "number" },
@@ -49,6 +66,12 @@ const cardSchema = {
     "summarySource",
     "parentCardID",
     "related",
+    "checklist",
+    "prefix",
+    "number",
+    "key",
+    "worktree",
+    "worktreeDirectory",
     "startedAt",
     "createdAt",
     "updatedAt",
@@ -107,6 +130,8 @@ export const KanbanRpc = Rpc.define({
           directory: nullableString,
           parentCardID: nullableString,
           related: { type: "array", items: { type: "string" } },
+          checklist: { type: "array", items: checklistItemSchema },
+          worktree: { type: "boolean" },
           start: { type: "boolean" },
         },
         required: ["title"],
@@ -129,6 +154,8 @@ export const KanbanRpc = Rpc.define({
           column: { type: "string" },
           parentCardID: nullableString,
           related: { type: "array", items: { type: "string" } },
+          checklist: { type: "array", items: checklistItemSchema },
+          worktree: { type: "boolean" },
         },
         required: ["sessionID"],
       },

@@ -3,9 +3,11 @@ import { KanbanRpc } from "./rpc"
 import {
   COLUMNS,
   META_KEY,
+  cardKey,
   emptyMeta,
   isColumn,
   isSummarySource,
+  normalizeChecklist,
   truncate,
   type CardCompact,
   type CardFinishedOutcome,
@@ -112,6 +114,15 @@ function readMeta(session: SessionInfo): CardMeta | null {
     summarySource: isSummarySource(value.summarySource) ? value.summarySource : "none",
     parentCardID: typeof value.parentCardID === "string" ? value.parentCardID : null,
     related: Array.isArray(value.related) ? value.related.filter((item): item is string => typeof item === "string") : [],
+    checklist: normalizeChecklist(value.checklist),
+    prefix: typeof value.prefix === "string" && value.prefix.trim() ? value.prefix.trim().toUpperCase() : null,
+    number:
+      typeof value.number === "number" && Number.isInteger(value.number) && value.number > 0 ? value.number : null,
+    worktree: value.worktree === true,
+    worktreeDirectory:
+      typeof value.worktreeDirectory === "string" && value.worktreeDirectory.trim()
+        ? value.worktreeDirectory.trim()
+        : null,
     startedAt: typeof value.startedAt === "number" ? value.startedAt : null,
     createdAt: typeof value.createdAt === "number" ? value.createdAt : now,
     updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : now,
@@ -128,6 +139,12 @@ function toCardView(session: SessionInfo, meta: CardMeta, running: ReadonlySet<s
     summarySource: meta.summarySource,
     parentCardID: meta.parentCardID,
     related: meta.related,
+    checklist: meta.checklist,
+    prefix: meta.prefix,
+    number: meta.number,
+    key: cardKey(meta.prefix, meta.number),
+    worktree: meta.worktree,
+    worktreeDirectory: meta.worktreeDirectory,
     startedAt: meta.startedAt,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
@@ -147,8 +164,205 @@ function toCompact(card: CardView): CardCompact {
     summary: truncate(card.summary, 500),
     parentCardID: card.parentCardID,
     directory: card.directory,
+    worktree: card.worktree,
+    worktreeDirectory: card.worktreeDirectory,
+    key: card.key,
     updatedAt: card.updatedAt,
   }
+}
+
+const PROJECT_COUNTERS_KEY = "kanban.projectCounters"
+let identityQueue: Promise<unknown> = Promise.resolve()
+const identityInitialized = new WeakSet<object>()
+
+function withIdentityLock<T>(task: () => Promise<T>): Promise<T> {
+  const run = identityQueue.then(task, task)
+  identityQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+function directoryBaseName(directory: string): string {
+  const parts = directory.replace(/\\/g, "/").split("/").filter(Boolean)
+  return parts[parts.length - 1] ?? ""
+}
+
+function projectPrefixTokens(directory: string): string[] {
+  const base = directoryBaseName(directory)
+  return base.split(/[^A-Za-z0-9]+/).filter(Boolean)
+}
+
+function sanitizePrefixPart(part: string): string {
+  return part.replace(/[^A-Za-z0-9]/g, "").toUpperCase()
+}
+
+function deriveBasePrefix(directory: string): string {
+  const tokens = projectPrefixTokens(directory)
+  const first = tokens[0] ? sanitizePrefixPart(tokens[0]) : ""
+  if (first) return first.slice(0, 12)
+  const collapsed = sanitizePrefixPart(directoryBaseName(directory))
+  return collapsed.slice(0, 8) || "TASK"
+}
+
+function prefixCandidates(directory: string): string[] {
+  const tokens = projectPrefixTokens(directory)
+  const base = deriveBasePrefix(directory)
+  const candidates: string[] = [base]
+  const rest = tokens.slice(1).map(sanitizePrefixPart).filter(Boolean)
+  let suffix = ""
+  for (const part of rest) {
+    suffix += part[0] ?? ""
+    const candidate = `${base}${suffix}`.slice(0, 16)
+    if (!candidates.includes(candidate)) candidates.push(candidate)
+  }
+  for (let index = 2; index <= 99; index++) {
+    const candidate = `${base}${index}`.slice(0, 16)
+    if (!candidates.includes(candidate)) candidates.push(candidate)
+  }
+  return candidates
+}
+
+function chooseProjectPrefix(directory: string, prefixToDirectory: Map<string, string>): string {
+  for (const candidate of prefixCandidates(directory)) {
+    const owner = prefixToDirectory.get(candidate)
+    if (!owner || owner === directory) return candidate
+  }
+  const base = deriveBasePrefix(directory)
+  let index = 2
+  while (prefixToDirectory.has(`${base}${index}`)) index++
+  return `${base}${index}`.slice(0, 16)
+}
+
+async function readProjectCounters(ctx: ServerCtx): Promise<Record<string, number>> {
+  try {
+    const raw = await ctx.storage.get(PROJECT_COUNTERS_KEY)
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
+    const result: Record<string, number> = {}
+    for (const [directory, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        result[directory] = Math.floor(value)
+      }
+    }
+    return result
+  } catch (error) {
+    console.error("[kanban] failed to read project counters", error)
+    return {}
+  }
+}
+
+async function writeProjectCounters(ctx: ServerCtx, counters: Record<string, number>): Promise<void> {
+  await ctx.storage.set(PROJECT_COUNTERS_KEY, counters)
+}
+
+async function ensureCardIdentities(ctx: ServerCtx): Promise<void> {
+  if (identityInitialized.has(ctx)) return
+  await withIdentityLock(async () => {
+    if (identityInitialized.has(ctx)) return
+    const sessions = await listAllSessions(ctx)
+    const counters = await readProjectCounters(ctx)
+    let countersChanged = false
+    const entries: Array<{ session: SessionInfo; meta: CardMeta; directory: string }> = []
+    for (const session of sessions) {
+      const meta = readMeta(session)
+      if (!meta) continue
+      entries.push({ session, meta, directory: session.location?.directory ?? "" })
+    }
+
+    const directoryPrefix = new Map<string, string>()
+    const prefixDirectory = new Map<string, string>()
+    for (const entry of entries) {
+      if (!entry.meta.prefix) continue
+      if (!directoryPrefix.has(entry.directory)) {
+        directoryPrefix.set(entry.directory, entry.meta.prefix)
+      }
+      if (!prefixDirectory.has(entry.meta.prefix)) {
+        prefixDirectory.set(entry.meta.prefix, entry.directory)
+      }
+    }
+    for (const entry of entries) {
+      if (directoryPrefix.has(entry.directory)) continue
+      const prefix = chooseProjectPrefix(entry.directory, prefixDirectory)
+      directoryPrefix.set(entry.directory, prefix)
+      if (!prefixDirectory.has(prefix)) prefixDirectory.set(prefix, entry.directory)
+    }
+
+    const desired = new Map<string, { prefix: string; number: number | null }>()
+    const unnumbered = entries
+      .filter((entry) => !entry.meta.number)
+      .sort((a, b) => a.meta.createdAt - b.meta.createdAt || a.session.id.localeCompare(b.session.id))
+    for (const entry of entries) {
+      const prefix = directoryPrefix.get(entry.directory) ?? deriveBasePrefix(entry.directory)
+      if (entry.meta.number) {
+        if (!counters[entry.directory] || counters[entry.directory] < entry.meta.number) {
+          counters[entry.directory] = entry.meta.number
+          countersChanged = true
+        }
+        desired.set(entry.session.id, { prefix, number: entry.meta.number })
+      } else {
+        desired.set(entry.session.id, { prefix, number: null })
+      }
+    }
+    for (const entry of unnumbered) {
+      const prefix = directoryPrefix.get(entry.directory) ?? deriveBasePrefix(entry.directory)
+      const next = (counters[entry.directory] ?? 0) + 1
+      counters[entry.directory] = next
+      countersChanged = true
+      desired.set(entry.session.id, { prefix, number: next })
+    }
+    for (const entry of entries) {
+      const target = desired.get(entry.session.id)
+      if (!target) continue
+      if (entry.meta.prefix === target.prefix && entry.meta.number === target.number) continue
+      const fresh = await ctx.session.get({ sessionID: entry.session.id as never })
+      const freshMeta = readMeta(fresh)
+      if (!freshMeta) continue
+      const nextMeta: CardMeta = {
+        ...freshMeta,
+        prefix: target.prefix,
+        number: freshMeta.number ?? target.number,
+      }
+      if (nextMeta.prefix === freshMeta.prefix && nextMeta.number === freshMeta.number) continue
+      await saveMeta(ctx, fresh, nextMeta)
+    }
+    if (countersChanged) await writeProjectCounters(ctx, counters)
+    identityInitialized.add(ctx)
+  })
+}
+
+async function allocateCardIdentity(
+  ctx: ServerCtx,
+  directory: string,
+): Promise<{ prefix: string; number: number }> {
+  await ensureCardIdentities(ctx)
+  return withIdentityLock(async () => {
+    const sessions = await listAllSessions(ctx)
+    const counters = await readProjectCounters(ctx)
+    const directoryPrefix = new Map<string, string>()
+    const prefixDirectory = new Map<string, string>()
+    let maxExisting = 0
+    for (const session of sessions) {
+      const meta = readMeta(session)
+      if (!meta) continue
+      const dir = session.location?.directory ?? ""
+      if (meta.prefix) {
+        if (!directoryPrefix.has(dir)) directoryPrefix.set(dir, meta.prefix)
+        if (!prefixDirectory.has(meta.prefix)) prefixDirectory.set(meta.prefix, dir)
+      }
+      if (dir === directory && meta.number && meta.number > maxExisting) maxExisting = meta.number
+    }
+    let prefix = directoryPrefix.get(directory)
+    if (!prefix) {
+      prefix = chooseProjectPrefix(directory, prefixDirectory)
+      directoryPrefix.set(directory, prefix)
+      if (!prefixDirectory.has(prefix)) prefixDirectory.set(prefix, directory)
+    }
+    const next = Math.max(counters[directory] ?? 0, maxExisting) + 1
+    counters[directory] = next
+    await writeProjectCounters(ctx, counters)
+    return { prefix, number: next }
+  })
 }
 
 async function listAllSessions(ctx: ServerCtx): Promise<SessionInfo[]> {
@@ -168,6 +382,7 @@ async function listCards(
   running: ReadonlySet<string>,
   filter?: { column?: string },
 ): Promise<CardView[]> {
+  await ensureCardIdentities(ctx)
   const sessions = await listAllSessions(ctx)
   const cards: CardView[] = []
   for (const session of sessions) {
@@ -219,12 +434,19 @@ async function createCard(
 
   const column: Column = isColumn(input.column) ? input.column : "todo"
   const directory = input.directory?.trim() || parentDirectory || fallbackDirectory || ctx.location.directory
-  const meta = emptyMeta({
-    column,
-    prompt: input.prompt ?? "",
-    parentCardID: input.parentCardID ?? null,
-    related: Array.isArray(input.related) ? [...new Set(input.related.filter((item) => typeof item === "string"))] : [],
-  })
+  const identity = await allocateCardIdentity(ctx, directory)
+  const meta: CardMeta = {
+    ...emptyMeta({
+      column,
+      prompt: input.prompt ?? "",
+      parentCardID: input.parentCardID ?? null,
+      related: Array.isArray(input.related) ? [...new Set(input.related.filter((item) => typeof item === "string"))] : [],
+      checklist: input.checklist,
+      worktree: input.worktree === true,
+    }),
+    prefix: identity.prefix,
+    number: identity.number,
+  }
 
   const created = await ctx.session.create({
     title,
@@ -286,9 +508,31 @@ async function updateCard(
     next.related = [...new Set(input.related.filter((item) => typeof item === "string" && item && item !== input.sessionID))]
   }
 
+  if (input.checklist !== undefined) {
+    next.checklist = normalizeChecklist(input.checklist)
+  }
+
+  if (input.worktree !== undefined) {
+    if (typeof input.worktree !== "boolean") throw new Error("worktree must be a boolean")
+    if (meta.worktreeDirectory && input.worktree === false) {
+      throw new Error("Cannot disable worktree for a card that already has a worktree directory")
+    }
+    if (meta.startedAt && input.worktree !== meta.worktree) {
+      throw new Error("Cannot change worktree setting after the card has started")
+    }
+    next.worktree = input.worktree
+  }
+
   next.updatedAt = Date.now()
   await saveMeta(ctx, session, next, nextTitle)
   return getCard(ctx, running, input.sessionID)
+}
+
+function worktreeName(meta: CardMeta, sessionID: string): string {
+  const key = cardKey(meta.prefix, meta.number)
+  const base = key ? key.toLowerCase() : `card-${sessionID.slice(0, 8)}`
+  const slug = base.replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  return slug || `card-${sessionID.slice(0, 8)}`
 }
 
 async function startCard(ctx: ServerCtx, running: Set<string>, sessionID: string): Promise<CardView> {
@@ -298,18 +542,79 @@ async function startCard(ctx: ServerCtx, running: Set<string>, sessionID: string
   const prompt = meta.prompt.trim()
   if (!prompt) throw new Error("Card has no prompt to start")
 
+  const originalDirectory = session.location?.directory ?? null
+  let worktreeDirectory = meta.worktreeDirectory
+  let createdWorktree: string | null = null
+
+  if (meta.worktree && !worktreeDirectory) {
+    let created: { directory?: string } | undefined
+    try {
+      created = await ctx.worktree.create({
+        projectID: session.projectID as never,
+        name: worktreeName(meta, sessionID),
+      })
+    } catch (error) {
+      throw new Error(`Failed to create worktree: ${errorMessage(error)}`)
+    }
+    const directory = typeof created?.directory === "string" ? created.directory.trim() : ""
+    if (!directory) throw new Error("Worktree creation returned no directory")
+    worktreeDirectory = directory
+    createdWorktree = directory
+    try {
+      await ctx.session.move({ sessionID: sessionID as never, directory } as never)
+    } catch (error) {
+      try {
+        await ctx.worktree.remove({ projectID: session.projectID as never, directory, force: true })
+      } catch (removeError) {
+        console.error("[kanban] failed to remove worktree after move failure", removeError)
+      }
+      throw new Error(`Failed to move session to worktree: ${errorMessage(error)}`)
+    }
+  }
+
   const now = Date.now()
   const next: CardMeta = {
     ...meta,
+    worktreeDirectory,
     column: meta.startedAt ? meta.column : "in_progress",
     startedAt: meta.startedAt ?? now,
     updatedAt: now,
   }
-  await saveMeta(ctx, session, next)
+
+  const rollback = async () => {
+    let restoredMeta = meta
+    if (createdWorktree) {
+      let movedBack = false
+      if (originalDirectory && originalDirectory !== createdWorktree) {
+        try {
+          await ctx.session.move({ sessionID: sessionID as never, directory: originalDirectory } as never)
+          movedBack = true
+        } catch (moveError) {
+          console.error("[kanban] failed to move session back after start failure", moveError)
+        }
+      }
+      if (movedBack) {
+        try {
+          await ctx.worktree.remove({ projectID: session.projectID as never, directory: createdWorktree, force: false })
+        } catch (removeError) {
+          console.error("[kanban] failed to remove worktree after start failure", removeError)
+        }
+      } else {
+        restoredMeta = { ...meta, worktreeDirectory: createdWorktree }
+      }
+    }
+    try {
+      await saveMeta(ctx, session, restoredMeta)
+    } catch (restoreError) {
+      console.error("[kanban] failed to restore card metadata after start failure", restoreError)
+    }
+  }
+
   try {
+    await saveMeta(ctx, session, next)
     await ctx.session.prompt({ sessionID: sessionID as never, text: prompt })
   } catch (error) {
-    await saveMeta(ctx, session, meta)
+    await rollback()
     throw error
   }
   running.add(sessionID)
@@ -536,6 +841,7 @@ export default Plugin.define({
   async setup(ctx) {
     const running = new Set<string>()
     const controller = new AbortController()
+    await ensureCardIdentities(ctx)
 
     const rpcRegistration = await ctx.rpc.register(KanbanRpc, {
       list: async (input) => {
@@ -633,7 +939,7 @@ export default Plugin.define({
       editor.add({
         name: "create",
         description:
-          "Create a kanban card as a new independent session in ToDo. Optional prompt is sent when the card is started; parentCardID links it under another card without waking the parent session.",
+          "Create a kanban card as a new independent session in ToDo. Optional prompt is sent when the card is started; parentCardID links it under another card without waking the parent session. Set worktree=true to start the card in its own git worktree folder.",
         input: jsonObject(
           {
             title: stringProp,
@@ -642,6 +948,7 @@ export default Plugin.define({
             directory: nullableStringProp,
             parentCardID: nullableStringProp,
             related: stringArrayProp,
+            worktree: booleanProp,
             start: booleanProp,
           },
           ["title"],
@@ -662,7 +969,7 @@ export default Plugin.define({
       editor.add({
         name: "update",
         description:
-          "Update a kanban card: column, title, prompt, related links, parentCardID or cached summary. Omit sessionID to update the current session's card; use summary to write your final result for other agents.",
+          "Update a kanban card: column, title, prompt, related links, parentCardID, worktree flag or cached summary. Omit sessionID to update the current session's card; use summary to write your final result for other agents.",
         input: jsonObject({
           sessionID: stringProp,
           title: stringProp,
@@ -671,6 +978,7 @@ export default Plugin.define({
           column: { type: "string", enum: [...COLUMNS] },
           parentCardID: nullableStringProp,
           related: stringArrayProp,
+          worktree: booleanProp,
         }),
         options: { namespace: "kanban" },
         execute: async (raw, context) => {
